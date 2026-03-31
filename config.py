@@ -12,8 +12,9 @@ RDMS_PASSWORD = "2336066lxh"
 # 查询最近多少分钟的日志（与 cron 间隔对齐）
 QUERY_INTERVAL_MINUTES = 5
 
-# SLS 查询语句
-ERROR_QUERY = "ERROR | with_pack_meta"
+# SLS 查询语句（只查询真正的 ERROR 和包含异常的 WARN 级别日志）
+# 使用日志级别字段精确匹配，避免误匹配包含 "ERROR" 文本的 INFO 日志
+ERROR_QUERY = "(level: ERROR OR (level: WARN AND (Exception OR leak OR timeout OR deadlock))) | with_pack_meta"
 
 # 级别过滤：第一行是这些级别且无异常堆栈则跳过
 NOISE_KEYWORDS = [
@@ -29,6 +30,17 @@ INFRA_KEYWORDS = [
     "XxlJobRemotingUtil",
     "ExecutorRegistryThread",
     "Bootstrap Success",
+    # MyBatis/JDBC SQL 日志特征
+    "==>  Preparing:",
+    "==> Parameters:",
+    "<==      Total:",
+    "<==    Columns:",
+    "<==        Row:",
+    "SqlSession",
+    "Creating a new SqlSession",
+    "JDBC Connection",
+    "will not be managed by Spring",
+    "was not registered for synchronization",
 ]
 
 # 单次最多拉取条数

@@ -90,6 +90,7 @@ def _login() -> str:
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.chrome.options import Options
     import threading
+    import glob
 
     captured_token = []
 
@@ -105,6 +106,21 @@ def _login() -> str:
         opts.add_argument("--window-size=1280,800")
         opts.set_capability("goog:loggingPrefs", {"performance": "ALL"})
         return webdriver.Chrome(options=opts)
+
+    def cleanup_temp_images():
+        """清理当前目录下的临时图片文件"""
+        script_dir = os.path.dirname(__file__)
+        patterns = ["*.png", "*.jpg", "*.jpeg", "*.gif"]
+        deleted_count = 0
+        for pattern in patterns:
+            for img_file in glob.glob(os.path.join(script_dir, pattern)):
+                try:
+                    os.remove(img_file)
+                    deleted_count += 1
+                except Exception as e:
+                    pass
+        if deleted_count > 0:
+            print(f"  [登录] 清理了 {deleted_count} 个临时图片文件")
 
     print("  [登录] 启动浏览器（无头模式）...")
     driver = start_driver()
@@ -185,6 +201,7 @@ def _login() -> str:
                                     client_id = login_data.get("clientid", "e5cd7e4891bf95d1d19206ce24a7b32e")
                                     print(f"  [登录] 成功，token 前20位: {token[:20]}...")
                                     print(f"  [登录] clientid: {client_id}")
+                                    cleanup_temp_images()
                                     return token, client_id
                                 else:
                                     login_success = False
@@ -197,6 +214,7 @@ def _login() -> str:
                     client_id = driver.execute_script("return localStorage.getItem('clientid')")
                     if token:
                         print(f"  [登录] 从 localStorage 获取 token 前20位: {token[:20]}...")
+                        cleanup_temp_images()
                         return token, client_id or "e5cd7e4891bf95d1d19206ce24a7b32e"
 
             # 失败则刷新验证码重试
@@ -416,19 +434,19 @@ def fetch_error_logs(prod_url: str, sls_ticket: str) -> tuple[list[dict], bool]:
 
 def analyze_errors(error_logs: list[dict]) -> list[dict]:
     """调用 Claude 分析报错原因，返回已确认原因的报错列表"""
-    # 按 content 去重
+    # 按 content 去重，同时保留完整的 log 对象
     seen = {}
     for log in error_logs:
         content = log.get("content", "")
         key = content[25:200] if len(content) > 25 else content
         if key not in seen:
-            seen[key] = content
+            seen[key] = log
         if len(seen) >= config.MAX_ERRORS_TO_ANALYZE:
             break
 
     log_text = "\n\n".join(
-        f"[报错 {i+1}]\n{content[:600]}"
-        for i, content in enumerate(seen.values())
+        f"[报错 {i+1}]\n{log.get('content', '')[:1200]}"
+        for i, log in enumerate(seen.values())
     )
 
     client = anthropic.Anthropic(
@@ -448,21 +466,33 @@ def analyze_errors(error_logs: list[dict]) -> list[dict]:
                     "- 商品相关：商品查询、库存扣减、价格计算异常\n"
                     "- 数据库 SQL 异常：死锁、超时、唯一键冲突\n"
                     "- 第三方接口调用失败：支付宝、微信、物流、供应商接口\n"
-                    "- 业务逻辑异常：空指针、参数校验失败、数据不一致\n\n"
+                    "- 业务逻辑异常：空指针、参数校验失败、数据不一致\n"
+                    "- API 接口异常：请求地址、参数错误、未知异常\n\n"
                     "对每条报错，判断是否能从日志内容直接确定根本原因（无需额外排查）。\n\n"
                     "请严格按以下 JSON 格式返回，不要输出任何其他内容：\n"
                     "[\n"
                     "  {\n"
                     '    "id": 1,\n'
                     '    "confirmed": true,\n'
+                    '    "service": "服务名称（从日志中提取，如 order-service、product-service 等）",\n'
                     '    "title": "简短的问题标题",\n'
                     '    "cause": "明确的根本原因（仅在 confirmed=true 时填写）",\n'
                     '    "suggestion": "具体的处理建议"\n'
                     "  }\n"
                     "]\n\n"
-                    "confirmed 判断标准：\n"
-                    "- true：日志中有明确的错误信息、错误码、具体字段或数据，可以直接定位原因\n"
-                    "- false：日志信息模糊、只有异常类型没有详情、需要查数据库或代码才能确认\n\n"
+                    "confirmed 判断标准（重要）：\n"
+                    "- true：只要日志中包含以下任一信息，就应该标记为 true：\n"
+                    "  * 明确的请求地址/API 端点（如 /api/order/create）\n"
+                    "  * 具体的业务场景（如订单支付、商品查询）\n"
+                    "  * 异常类型 + 业务上下文（如 NullPointerException 发生在某个具体接口）\n"
+                    "  * 错误码、错误信息、具体字段名\n"
+                    "  * 堆栈信息中的类名和方法名\n"
+                    "  即使没有完整堆栈，只要能定位到具体的业务场景或接口，就应该推送给开发人员关注\n"
+                    "- false：仅当日志完全没有业务上下文，只有纯技术异常类型时才标记为 false\n\n"
+                    "service 提取规则：\n"
+                    "- 从日志的第一行或线程名中提取服务名，如 [order-service]、[product-service] 等\n"
+                    "- 如果没有明确的服务名，根据包名或类名推断（如 com.xxx.order -> order-service）\n"
+                    "- 如果无法确定，填写 \"未知服务\"\n\n"
                     "重要：所有字段值必须是单行字符串，不能包含换行符。\n\n"
                     f"{log_text}"
                 ),
@@ -480,11 +510,23 @@ def analyze_errors(error_logs: list[dict]) -> list[dict]:
     json_str = raw[start:end]
     try:
         items = json.loads(json_str)
-    except json.JSONDecodeError:
-        # 清理字段值内的换行符后重试
+    except json.JSONDecodeError as e:
+        print(f"  [Claude] JSON 解析失败: {e}")
+        print(f"  [Claude] 原始响应（前1000字符）:\n{raw[:1000]}")
+        # 清理常见的 JSON 格式问题
         import re
-        json_str = re.sub(r'(?<=: ")(.*?)(?=")', lambda m: m.group(0).replace("\n", "\\n"), json_str, flags=re.DOTALL)
-        items = json.loads(json_str)
+        # 1. 清理字段值内的换行符
+        json_str = re.sub(r'(?<=: ")(.*?)(?=")', lambda m: m.group(0).replace("\n", " "), json_str, flags=re.DOTALL)
+        # 2. 清理多余的逗号（如 },] 或 ,}）
+        json_str = re.sub(r',\s*([}\]])', r'\1', json_str)
+        # 3. 清理未转义的引号
+        json_str = re.sub(r'(?<!\\)"(?=\w)', r'\\"', json_str)
+        try:
+            items = json.loads(json_str)
+        except json.JSONDecodeError as e2:
+            print(f"  [Claude] 清理后仍然失败: {e2}")
+            print(f"  [Claude] 清理后的 JSON（前1000字符）:\n{json_str[:1000]}")
+            return []
     return [item for item in items if item.get("confirmed")]
 
 
@@ -552,6 +594,7 @@ def send_dingtalk(new_items: list[tuple], time_range: str) -> None:
     title = f"【线上报错警告】{len(new_items)} 个已确认问题"
     items_md = "\n\n".join(
         f"**{item['title']}**\n\n"
+        f"- 服务：{item.get('service', '未知服务')}\n"
         f"- 原因：{item['cause']}\n"
         f"- 建议：{item['suggestion']}"
         for _, item in new_items
@@ -622,6 +665,7 @@ def run_once(prod_url: str, sls_ticket: str) -> bool:
     print("=" * 80)
     for i, item in enumerate(confirmed, 1):
         print(f"\n[问题 {i}] {item.get('title', 'N/A')}")
+        print(f"  服务：{item.get('service', '未知服务')}")
         print(f"  原因：{item.get('cause', 'N/A')}")
         print(f"  建议：{item.get('suggestion', 'N/A')}")
     print("=" * 80)
@@ -636,7 +680,7 @@ def run_once(prod_url: str, sls_ticket: str) -> bool:
     body_lines = [f"## 【线上报错警告】{len(new_items)} 个已确认问题",
                   f"\n**检测时间：** {now_str}\n\n---\n"]
     for _, item in new_items:
-        body_lines.append(f"**{item['title']}**\n- 原因：{item['cause']}\n- 建议：{item['suggestion']}")
+        body_lines.append(f"**{item['title']}**\n- 服务：{item.get('service', '未知服务')}\n- 原因：{item['cause']}\n- 建议：{item['suggestion']}")
     print("\n" + "\n\n".join(body_lines))
 
     mark_sent([fp for fp, _ in new_items])
