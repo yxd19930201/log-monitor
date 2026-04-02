@@ -16,6 +16,7 @@ env/
 *.swo
 
 # Project specific
+config.py
 .sent_cache.json
 *.png
 test_*.py

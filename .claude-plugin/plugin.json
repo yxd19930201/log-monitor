@@ -1,0 +1,14 @@
+{
+  "name": "log-monitor",
+  "description": "线上日志监控：自动拉取阿里云 SLS 报错日志，用 Claude 分析根因，通过钉钉机器人推送到技术群",
+  "version": "1.0.0",
+  "author": {
+    "name": "jucai365",
+    "email": ""
+  },
+  "homepage": "",
+  "repository": "",
+  "license": "MIT",
+  "keywords": ["log", "monitoring", "aliyun", "sls", "dingtalk", "claude", "java", "devops"],
+  "skills": ["log-monitor"]
+}

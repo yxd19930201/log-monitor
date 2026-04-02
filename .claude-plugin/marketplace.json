@@ -1,0 +1,15 @@
+{
+  "name": "devops-skills",
+  "owner": {
+    "name": "jucai365"
+  },
+  "plugins": [
+    {
+      "name": "log-monitor",
+      "source": ".",
+      "description": "线上日志监控：拉取阿里云 SLS 报错、Claude 分析根因、钉钉推送",
+      "version": "1.0.0",
+      "keywords": ["log", "monitoring", "aliyun", "sls", "dingtalk", "devops"]
+    }
+  ]
+}

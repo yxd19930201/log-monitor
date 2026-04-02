@@ -412,21 +412,38 @@ def fetch_error_logs(prod_url: str, sls_ticket: str) -> tuple[list[dict], bool]:
     if expired:
         return [], True
 
-    # Python 侧过滤基础设施噪音
-    # 注意：只检查第一行的级别，避免把"INFO 开头但含异常堆栈"的日志误过滤
+    # Python 侧严格过滤：只保留真正的报错日志
     filtered = []
+    filtered_out_infra = 0
+    filtered_out_normal = 0
+
     for log in raw_logs:
         content = log.get("content", "")
         first_line = content.split("\n")[0]
-        # 纯 INFO/WARN 且不含异常堆栈的跳过
-        has_exception = any(k in content for k in ["Exception", "Error:", "Caused by"])
-        if not has_exception and any(kw in first_line for kw in config.NOISE_KEYWORDS):
-            continue
-        # 纯基础设施噪音（无论是否有堆栈）直接跳过
-        if any(kw in content for kw in config.INFRA_KEYWORDS):
-            continue
-        filtered.append(log)
 
+        # 1. 先过滤基础设施噪音（无论级别）
+        if any(kw in content for kw in config.INFRA_KEYWORDS):
+            filtered_out_infra += 1
+            continue
+
+        # 2. 检查是否是真正的 ERROR 级别日志
+        is_error = " ERROR " in first_line or "  ERROR  " in first_line
+
+        # 3. 检查是否是包含异常的 WARN 级别日志
+        is_warn_with_exception = (
+            (" WARN " in first_line or "  WARN  " in first_line) and
+            any(k in content for k in ["Exception", "Error:", "Caused by", "leak", "timeout", "deadlock"])
+        )
+
+        # 4. 只保留 ERROR 或 WARN+异常 的日志
+        if is_error or is_warn_with_exception:
+            filtered.append(log)
+        else:
+            filtered_out_normal += 1
+            # 打印被过滤掉的正常日志的第一行（用于调试）
+            print(f"  [过滤] 非报错日志: {first_line[:100]}")
+
+    print(f"  [过滤统计] 原始日志: {len(raw_logs)} 条, 保留: {len(filtered)} 条, 过滤基础设施: {filtered_out_infra} 条, 过滤正常日志: {filtered_out_normal} 条")
     return filtered, False
 
 
@@ -445,7 +462,7 @@ def analyze_errors(error_logs: list[dict]) -> list[dict]:
             break
 
     log_text = "\n\n".join(
-        f"[报错 {i+1}]\n{log.get('content', '')[:1200]}"
+        f"[报错 {i+1}]\n{log.get('content', '')[:2000]}"
         for i, log in enumerate(seen.values())
     )
 
@@ -475,6 +492,7 @@ def analyze_errors(error_logs: list[dict]) -> list[dict]:
                     '    "id": 1,\n'
                     '    "confirmed": true,\n'
                     '    "service": "服务名称（从日志中提取，如 order-service、product-service 等）",\n'
+                    '    "api": "接口路径（如 /api/order/create，无法确定则填 null）",\n'
                     '    "title": "简短的问题标题",\n'
                     '    "cause": "明确的根本原因（仅在 confirmed=true 时填写）",\n'
                     '    "suggestion": "具体的处理建议"\n'
@@ -493,6 +511,10 @@ def analyze_errors(error_logs: list[dict]) -> list[dict]:
                     "- 从日志的第一行或线程名中提取服务名，如 [order-service]、[product-service] 等\n"
                     "- 如果没有明确的服务名，根据包名或类名推断（如 com.xxx.order -> order-service）\n"
                     "- 如果无法确定，填写 \"未知服务\"\n\n"
+                    "api 提取规则：\n"
+                    "- 从日志中提取明确的 HTTP 接口路径，如 /api/order/create、/prod-api/xxx 等\n"
+                    "- 可以从请求 URL、RequestMapping 注解、日志打印的接口路径中提取\n"
+                    "- 如果日志中没有明确的接口路径，填写 null\n\n"
                     "重要：所有字段值必须是单行字符串，不能包含换行符。\n\n"
                     f"{log_text}"
                 ),
@@ -595,7 +617,8 @@ def send_dingtalk(new_items: list[tuple], time_range: str) -> None:
     items_md = "\n\n".join(
         f"**{item['title']}**\n\n"
         f"- 服务：{item.get('service', '未知服务')}\n"
-        f"- 原因：{item['cause']}\n"
+        + (f"- 接口：{item['api']}\n" if item.get('api') else "")
+        + f"- 原因：{item['cause']}\n"
         f"- 建议：{item['suggestion']}"
         for _, item in new_items
     )
@@ -646,12 +669,23 @@ def run_once(prod_url: str, sls_ticket: str) -> bool:
     print("=" * 80)
     for i, log in enumerate(error_logs, 1):
         content = log.get("content", "")
-        # 只打印前500个字符，避免输出过长
-        preview = content[:500] if len(content) > 500 else content
+        # 打印日志的完整结构（用于调试）
         print(f"\n[报错 {i}]")
+        print(f"日志对象的所有键: {list(log.keys())}")
+        # 打印除 content 外的所有字段
+        for key in log.keys():
+            if key != "content":
+                print(f"  {key}: {log[key]}")
+        # 打印内容长度和预览
+        print(f"内容长度: {len(content)} 字符")
+        preview = content[:500] if len(content) > 500 else content
+        print(f"内容:")
         print(preview)
         if len(content) > 500:
-            print(f"... (共 {len(content)} 字符，已截断)")
+            print(f"... (已截断，完整内容共 {len(content)} 字符)")
+            # 如果内容很长，也打印最后 200 字符，看看堆栈结尾
+            print(f"\n最后 200 字符:")
+            print(content[-200:])
     print("=" * 80)
 
     print(f"\n调用 Claude 分析中...")
@@ -666,6 +700,8 @@ def run_once(prod_url: str, sls_ticket: str) -> bool:
     for i, item in enumerate(confirmed, 1):
         print(f"\n[问题 {i}] {item.get('title', 'N/A')}")
         print(f"  服务：{item.get('service', '未知服务')}")
+        if item.get('api'):
+            print(f"  接口：{item['api']}")
         print(f"  原因：{item.get('cause', 'N/A')}")
         print(f"  建议：{item.get('suggestion', 'N/A')}")
     print("=" * 80)
@@ -680,7 +716,11 @@ def run_once(prod_url: str, sls_ticket: str) -> bool:
     body_lines = [f"## 【线上报错警告】{len(new_items)} 个已确认问题",
                   f"\n**检测时间：** {now_str}\n\n---\n"]
     for _, item in new_items:
-        body_lines.append(f"**{item['title']}**\n- 服务：{item.get('service', '未知服务')}\n- 原因：{item['cause']}\n- 建议：{item['suggestion']}")
+        line = f"**{item['title']}**\n- 服务：{item.get('service', '未知服务')}\n"
+        if item.get('api'):
+            line += f"- 接口：{item['api']}\n"
+        line += f"- 原因：{item['cause']}\n- 建议：{item['suggestion']}"
+        body_lines.append(line)
     print("\n" + "\n\n".join(body_lines))
 
     mark_sent([fp for fp, _ in new_items])
